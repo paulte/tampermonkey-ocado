@@ -3,6 +3,8 @@
 
   "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
 
+  "minimumReleaseAge": "7 days",
+
   "enabledManagers": ["github-actions", "npm", "pre-commit"],
 
   "rebaseWhen": "behind-base-branch",
