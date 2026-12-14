@@ -1,0 +1,140 @@
+---
+name: Autofix Renovate JSON
+
+"on":
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  format-renovate:
+    # Keep this pilot off until its dedicated App is installed.
+    if: >-
+      vars.FORMATTER_APP_CLIENT_ID != '' &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      github.event.pull_request.user.login == 'renovate[bot]' &&
+      startsWith(github.event.pull_request.head.ref, 'renovate/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out trusted base only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+
+      - name: Install trusted lockfile dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Prepare whitespace-only correction
+        id: prepare
+        env:
+          READ_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import prettier from 'prettier';
+
+          const env = process.env;
+          const event = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+          const sha = event.pull_request.head.sha;
+          const headers = {
+            Authorization: 'Bearer ' + env.READ_TOKEN,
+            Accept: 'application/vnd.github+json',
+          };
+          const repo = env.GITHUB_API_URL + '/repos/' + env.GITHUB_REPOSITORY;
+          async function get(path) {
+            const response = await fetch(repo + path, { headers });
+            if (!response.ok) throw Error('GitHub read failed: HTTP ' + response.status);
+            return response.json();
+          }
+
+          const commit = await get('/git/commits/' + sha);
+          const tree = await get('/git/trees/' + commit.tree.sha);
+          const entry = tree.tree.find((item) => item.path === 'renovate.json');
+          if (!entry || entry.mode !== '100644' || entry.type !== 'blob') process.exit(0);
+          const blob = await get('/git/blobs/' + entry.sha);
+          if (blob.size > 100000 || blob.encoding !== 'base64') process.exit(0);
+          const original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+            .decode(Buffer.from(blob.content, 'base64'));
+          JSON.parse(original);
+          const config = await prettier.resolveConfig('renovate.json');
+          const fixed = await prettier.format(original, { ...config, parser: 'json' });
+          JSON.parse(fixed);
+          // Strip whitespace outside quoted strings only. Every other byte must match.
+          const tokens = (s) => s.replace(/"(?:[^"\\]|\\[\s\S])*"|[ \t\r\n]+/g,
+            (match) => match.startsWith('"') ? match : '');
+          if (tokens(original) !== tokens(fixed)) throw Error('Refusing a non-whitespace change');
+          if (original === fixed) process.exit(0);
+          fs.writeFileSync(env.RUNNER_TEMP + '/renovate-autofix.json', fixed);
+          fs.appendFileSync(env.GITHUB_OUTPUT, 'changed=true\n');
+          NODE
+
+      - name: Get narrowly scoped App token
+        if: steps.prepare.outputs.changed == 'true'
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.FORMATTER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.FORMATTER_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Commit the correction if the exact PR head still matches
+        if: steps.prepare.outputs.changed == 'true'
+        env:
+          READ_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const env = process.env;
+          const event = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+          const expected = event.pull_request.head;
+          const prURL = env.GITHUB_API_URL + '/repos/' + env.GITHUB_REPOSITORY +
+            '/pulls/' + event.number;
+          const response = await fetch(prURL, {
+            headers: { Authorization: 'Bearer ' + env.READ_TOKEN },
+          });
+          if (!response.ok) throw Error('Could not confirm current PR: HTTP ' + response.status);
+          const pr = await response.json();
+          if (pr.state !== 'open' || pr.base.ref !== 'main' ||
+              pr.head.repo?.id !== event.repository.id ||
+              pr.user.login !== 'renovate[bot]' || !pr.head.ref.startsWith('renovate/') ||
+              pr.head.ref !== expected.ref || pr.head.sha !== expected.sha) {
+            console.log('PR no longer matches the original event; no write.');
+            process.exit(0);
+          }
+
+          const mutation = 'mutation($input: CreateCommitOnBranchInput!) {' +
+            ' createCommitOnBranch(input: $input) { commit { oid url } } }';
+          const write = await fetch(env.GITHUB_GRAPHQL_URL, {
+            method: 'POST',
+            headers: { Authorization: 'Bearer ' + env.APP_TOKEN, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              query: mutation,
+              variables: { input: {
+                branch: { repositoryNameWithOwner: env.GITHUB_REPOSITORY, branchName: expected.ref },
+                expectedHeadOid: expected.sha,
+                message: { headline: 'style: format renovate.json' },
+                fileChanges: { additions: [{
+                  path: 'renovate.json',
+                  contents: fs.readFileSync(env.RUNNER_TEMP + '/renovate-autofix.json').toString('base64'),
+                }] },
+              } },
+            }),
+          });
+          const result = await write.json();
+          if (!write.ok || result.errors?.length || !result.data?.createCommitOnBranch?.commit) {
+            throw Error('No correction committed; the branch may have advanced or rejected the write.');
+          }
+          console.log('Formatting correction: ' + result.data.createCommitOnBranch.commit.url);
+          NODE
