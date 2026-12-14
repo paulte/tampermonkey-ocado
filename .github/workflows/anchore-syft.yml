@@ -5,8 +5,7 @@ name: Anchore Syft SBOM scan
   push:
     branches: ["main"]
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   Anchore-SBOM:
@@ -17,6 +16,8 @@ jobs:
     steps:
       - name: Checkout the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Scan the repository and upload dependency results
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610
