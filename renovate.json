@@ -5,14 +5,27 @@
 
   "enabledManagers": ["github-actions", "npm", "pre-commit"],
 
+  "rebaseWhen": "behind-base-branch",
   "dependencyDashboard": true,
 
   "labels": ["dependencies"],
 
   "packageRules": [
     {
-      "description": "Mark non-major dependency updates for automerge",
-      "matchUpdateTypes": ["patch", "pinDigest", "minor", "digest"],
+      "description": "Group related ESLint minor and patch updates",
+      "matchManagers": ["npm"],
+      "matchDepTypes": ["devDependencies"],
+      "matchPackageNames": ["eslint", "@eslint/js"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "ESLint minor and patch updates",
+      "groupSlug": "eslint-non-major"
+    },
+    {
+      "description": "Mark only low-risk npm tooling updates for automerge",
+      "matchManagers": ["npm"],
+      "matchDepTypes": ["devDependencies"],
+      "matchPackageNames": ["eslint", "@eslint/js", "prettier"],
+      "matchUpdateTypes": ["minor", "patch"],
       "addLabels": ["automerge"]
     }
   ]
