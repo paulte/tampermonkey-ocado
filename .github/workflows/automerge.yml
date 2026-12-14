@@ -18,21 +18,117 @@ on:
     types:
       - completed
   status: {}
+  workflow_run:
+    workflows: [Test]
+    types: [completed]
 
 permissions:
   contents: read
   pull-requests: read
 
 jobs:
+  test-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: read
+    outputs:
+      pull-request: ${{ steps.gate.outputs.number }}
+      head-sha: ${{ steps.gate.outputs.head }}
+    steps:
+      - id: gate
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const repo = context.repo;
+            const event = context.payload;
+            const run = event.workflow_run;
+            if (run && (run.event !== 'pull_request' || run.conclusion !== 'success')) {
+              return;
+            }
+            const head = event.pull_request?.head?.sha ?? run?.head_sha ??
+              event.check_suite?.head_sha ?? event.sha;
+            if (!/^[0-9a-f]{40}$/.test(head ?? '')) return;
+            let numbers = event.pull_request ? [event.pull_request.number] :
+              (run?.pull_requests ?? event.check_suite?.pull_requests ?? [])
+                .map(pr => pr.number);
+            if (numbers.length === 0) {
+              const prs = await github.paginate(
+                github.rest.repos.listPullRequestsAssociatedWithCommit,
+                { ...repo, commit_sha: head, per_page: 100 }
+              );
+              numbers = prs.filter(pr => pr.state === 'open' &&
+                pr.head.sha === head && pr.base.repo.full_name ===
+                  `${repo.owner}/${repo.repo}`).map(pr => pr.number);
+            }
+            numbers = [...new Set(numbers)];
+            if (numbers.length !== 1 || !Number.isSafeInteger(numbers[0])) {
+              core.notice('No uniquely identified pull request; skipping automerge.');
+              return;
+            }
+            const { data: pr } = await github.rest.pulls.get({
+              ...repo, pull_number: numbers[0]
+            });
+            if (pr.state !== 'open' || pr.draft || pr.head.sha !== head ||
+                !pr.head.repo || !pr.labels.some(label => label.name === 'automerge')) {
+              return;
+            }
+
+            // Bind to the actual Test workflow, current head and latest attempt.
+            const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+              ...repo, workflow_id: 'test.yml', event: 'pull_request',
+              head_sha: head, branch: pr.head.ref, per_page: 100
+            });
+            const latest = runs.filter(candidate => candidate.head_sha === head &&
+              candidate.head_repository?.id === pr.head.repo.id &&
+              (!candidate.pull_requests?.length ||
+                (candidate.pull_requests.length === 1 &&
+                  candidate.pull_requests[0].number === pr.number))
+            ).sort((a, b) => b.run_number - a.run_number)[0];
+            if (latest?.status !== 'completed' || latest.conclusion !== 'success') {
+              core.notice('Current pull request head has no successful latest Test run.');
+              return;
+            }
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+              ...repo, run_id: latest.id, attempt_number: latest.run_attempt, per_page: 100
+            });
+            const tests = jobs.filter(job => job.name === 'test');
+            if (tests.length !== 1 || tests[0].status !== 'completed' ||
+                tests[0].conclusion !== 'success') {
+              core.notice('Test / test did not actually pass; skipping automerge.');
+              return;
+            }
+            core.setOutput('number', String(pr.number));
+            core.setOutput('head', head);
+
   automerge:
+    needs: test-gate
+    if: needs.test-gate.outputs.pull-request != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
     steps:
+      - id: current-head
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          PR_NUMBER: ${{ needs.test-gate.outputs.pull-request }}
+          TESTED_HEAD: ${{ needs.test-gate.outputs.head-sha }}
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo, pull_number: Number(process.env.PR_NUMBER)
+            });
+            if (pr.state === 'open' && !pr.draft &&
+                pr.head.sha === process.env.TESTED_HEAD &&
+                pr.labels.some(label => label.name === 'automerge')) {
+              core.setOutput('ready', 'true');
+            }
       - id: automerge
+        if: steps.current-head.outputs.ready == 'true'
         name: automerge
         uses: paulte/automerge-action@795b1c01104f10bc5ba5b5ebfb266442e88249cd # v1.0.2
         env:
+          PULL_REQUEST: ${{ needs.test-gate.outputs.pull-request }}
           MERGE_DELETE_BRANCH: true
           GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
