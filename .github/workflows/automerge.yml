@@ -1,138 +1,151 @@
 name: automerge
 
-on:
-  pull_request:
-    types:
-      - labeled
-      - unlabeled
-      - synchronize
-      - opened
-      - edited
-      - ready_for_review
-      - reopened
-      - unlocked
-  pull_request_review:
-    types:
-      - submitted
-  check_suite:
-    types:
-      - completed
-  status: {}
+"on":
+  # Both entry points use the trusted main/default-branch workflow definition.
+  pull_request_target:
+    branches: [main]
+    types: [labeled, reopened, ready_for_review]
   workflow_run:
     workflows: [Test]
     types: [completed]
 
-permissions:
-  contents: read
-  pull-requests: read
+permissions: {}
+
+concurrency:
+  group: automerge-${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
-  test-gate:
+  automerge:
     if: >-
-      (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'automerge')) &&
-      (github.event_name != 'workflow_run' ||
-        (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'))
+      (github.event_name == 'pull_request_target' &&
+       github.event.pull_request.head.repo.id == github.event.repository.id &&
+       contains(github.event.pull_request.labels.*.name, 'automerge')) ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.id == github.event.repository.id &&
+       github.event.workflow_run.pull_requests[0].number)
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       actions: read
-      pull-requests: read
-    outputs:
-      pull-request: ${{ steps.gate.outputs.number }}
-      head-sha: ${{ steps.gate.outputs.head }}
-    steps:
-      - id: gate
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
-        with:
-          script: |
-            const repo = context.repo;
-            const event = context.payload;
-            const run = event.workflow_run;
-            if (run && (run.event !== 'pull_request' || run.conclusion !== 'success')) {
-              return;
-            }
-            const head = event.pull_request?.head?.sha ?? run?.head_sha ??
-              event.check_suite?.head_sha ?? event.sha;
-            if (!/^[0-9a-f]{40}$/.test(head ?? '')) return;
-            let numbers = event.pull_request ? [event.pull_request.number] :
-              (run?.pull_requests ?? event.check_suite?.pull_requests ?? [])
-                .map(pr => pr.number);
-            if (numbers.length === 0) {
-              const prs = await github.paginate(
-                github.rest.repos.listPullRequestsAssociatedWithCommit,
-                { ...repo, commit_sha: head, per_page: 100 }
-              );
-              numbers = prs.filter(pr => pr.state === 'open' &&
-                pr.head.sha === head && pr.base.repo.full_name ===
-                  `${repo.owner}/${repo.repo}`).map(pr => pr.number);
-            }
-            numbers = [...new Set(numbers)];
-            if (numbers.length !== 1 || !Number.isSafeInteger(numbers[0])) {
-              core.notice('No uniquely identified pull request; skipping automerge.');
-              return;
-            }
-            const { data: pr } = await github.rest.pulls.get({
-              ...repo, pull_number: numbers[0]
-            });
-            if (pr.state !== 'open' || pr.draft || pr.head.sha !== head ||
-                !pr.head.repo || !pr.labels.some(label => label.name === 'automerge')) {
-              return;
-            }
-
-            // Bind to the actual Test workflow, current head and latest attempt.
-            const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
-              ...repo, workflow_id: 'test.yml', event: 'pull_request',
-              head_sha: head, branch: pr.head.ref, per_page: 100
-            });
-            const latest = runs.filter(candidate => candidate.head_sha === head &&
-              candidate.head_repository?.id === pr.head.repo.id &&
-              (!candidate.pull_requests?.length ||
-                (candidate.pull_requests.length === 1 &&
-                  candidate.pull_requests[0].number === pr.number))
-            ).sort((a, b) => b.run_number - a.run_number)[0];
-            if (latest?.status !== 'completed' || latest.conclusion !== 'success') {
-              core.notice('Current pull request head has no successful latest Test run.');
-              return;
-            }
-            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
-              ...repo, run_id: latest.id, attempt_number: latest.run_attempt, per_page: 100
-            });
-            const tests = jobs.filter(job => job.name === 'test');
-            if (tests.length !== 1 || tests[0].status !== 'completed' ||
-                tests[0].conclusion !== 'success') {
-              core.notice('Test / test did not actually pass; skipping automerge.');
-              return;
-            }
-            core.setOutput('number', String(pr.number));
-            core.setOutput('head', head);
-
-  automerge:
-    needs: test-gate
-    if: needs.test-gate.outputs.pull-request != ''
-    runs-on: ubuntu-latest
-    permissions:
       contents: write
       pull-requests: write
     steps:
-      - id: current-head
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
-        env:
-          PR_NUMBER: ${{ needs.test-gate.outputs.pull-request }}
-          TESTED_HEAD: ${{ needs.test-gate.outputs.head-sha }}
+      # No checkout, artifacts, PR-provided code or executable PR content.
+      - name: Merge only the exact head with verified current Test
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const { data: pr } = await github.rest.pulls.get({
-              ...context.repo, pull_number: Number(process.env.PR_NUMBER)
-            });
-            if (pr.state === 'open' && !pr.draft &&
-                pr.head.sha === process.env.TESTED_HEAD &&
-                pr.labels.some(label => label.name === 'automerge')) {
-              core.setOutput('ready', 'true');
+            const repo = context.repo;
+            const repoId = context.payload.repository.id;
+            const workflowEvent = context.payload.workflow_run;
+            const prEvent = context.payload.pull_request;
+            const stop = reason => core.notice(reason);
+            const validSha = sha => /^[a-f0-9]{40}$/.test(sha ?? '');
+            const association = workflowEvent?.pull_requests ?? [];
+            const number = prEvent?.number ?? (association.length === 1 ? association[0].number : null);
+            if (!Number.isSafeInteger(number)) return stop('Event has no unique pull request.');
+            if (workflowEvent && (workflowEvent.event !== 'pull_request' ||
+                workflowEvent.conclusion !== 'success' ||
+                workflowEvent.path?.split('@')[0] !== '.github/workflows/test.yml')) {
+              return stop('Not a successful pull request Test completion.');
             }
-      - id: automerge
-        if: steps.current-head.outputs.ready == 'true'
-        name: automerge
-        uses: paulte/automerge-action@795b1c01104f10bc5ba5b5ebfb266442e88249cd # v1.0.2
-        env:
-          PULL_REQUEST: ${{ needs.test-gate.outputs.pull-request }}
-          MERGE_DELETE_BRANCH: true
-          GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+
+            const readPR = async () => (await github.rest.pulls.get({
+              ...repo, pull_number: number
+            })).data;
+            const readBase = async () => (await github.rest.repos.getBranch({
+              ...repo, branch: 'main'
+            })).data.commit.sha;
+            const eligible = pr => pr.state === 'open' && !pr.draft &&
+              pr.base.ref === 'main' && pr.base.repo?.id === repoId &&
+              pr.head.repo?.id === repoId && validSha(pr.head.sha) &&
+              pr.labels.some(label => label.name === 'automerge');
+            const first = await readPR();
+            if (!eligible(first)) return stop('Not an eligible same-repository PR to main.');
+            const head = first.head.sha;
+            const base = await readBase();
+            if (first.base.sha !== base ||
+                (workflowEvent && workflowEvent.head_sha !== head) ||
+                (prEvent && prEvent.head.sha !== head)) {
+              return stop('The event no longer matches the PR and current main.');
+            }
+
+            // Require GitHub to enforce strict freshness at merge time, not just in this job.
+            const { data: rules } = await github.request(
+              'GET /repos/{owner}/{repo}/rules/branches/{branch}', { ...repo, branch: 'main' }
+            );
+            if (!Array.isArray(rules) || !rules.some(rule =>
+                rule.type === 'required_status_checks' &&
+                rule.parameters?.strict_required_status_checks_policy === true &&
+                rule.parameters.required_status_checks?.some(check =>
+                  check.context === 'test' && check.integration_id === 15368))) {
+              return stop('No active strict main ruleset requiring GitHub Actions test. No merge.');
+            }
+
+            // A PR can change source being tested, but not the definition of the gate or Test.
+            const workflow = async ref => (await github.rest.repos.getContent({
+              ...repo, path: '.github/workflows/test.yml', ref
+            })).data;
+            const [baseTest, headTest] = await Promise.all([workflow(base), workflow(head)]);
+            if (baseTest.type !== 'file' || headTest.type !== 'file' ||
+                !validSha(baseTest.sha) || headTest.sha !== baseTest.sha) {
+              return stop('Test workflow differs from the trusted base; review manually.');
+            }
+            const matchPR = pr => pr.number === number && pr.head?.sha === head &&
+              pr.head?.ref === first.head.ref && pr.head?.repo?.id === repoId &&
+              pr.base?.sha === base && pr.base?.ref === 'main' && pr.base?.repo?.id === repoId;
+            const latest = async () => {
+              const { data } = await github.rest.actions.listWorkflowRuns({
+                ...repo, workflow_id: 'test.yml', event: 'pull_request',
+                head_sha: head, branch: first.head.ref, per_page: 100
+              });
+              if (data.total_count > data.workflow_runs.length) return null;
+              // Don't ignore a newer run with incomplete association metadata.
+              return data.workflow_runs.filter(run => run.head_sha === head &&
+                run.head_branch === first.head.ref && run.head_repository?.id === repoId)
+                .sort((a, b) => b.run_number - a.run_number)[0];
+            };
+
+            let run = await latest();
+            for (const delay of [1000, 2000]) {
+              // Allow GitHub's list endpoint to catch up to a verified completion event.
+              if (!workflowEvent || (run && run.run_number >= workflowEvent.run_number &&
+                  (run.id !== workflowEvent.id ||
+                   (run.status === 'completed' && run.run_attempt >= workflowEvent.run_attempt)))) break;
+              await new Promise(resolve => setTimeout(resolve, delay));
+              run = await latest();
+            }
+            if (!run || (workflowEvent && (run.run_number < workflowEvent.run_number ||
+                (run.id === workflowEvent.id && run.run_attempt < workflowEvent.run_attempt))) ||
+                run.status !== 'completed' || run.conclusion !== 'success' ||
+                run.pull_requests?.length !== 1 || !matchPR(run.pull_requests[0])) {
+              return stop('No successful latest Test bound to this PR, head and base.');
+            }
+            const { data: attempt } = await github.rest.actions.listJobsForWorkflowRunAttempt({
+              ...repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100
+            });
+            const tests = attempt.jobs.filter(job => job.name === 'test');
+            if (attempt.total_count > attempt.jobs.length || tests.length !== 1 ||
+                tests[0].status !== 'completed' || tests[0].conclusion !== 'success' ||
+                tests[0].head_sha !== head) {
+              return stop('Actual test job did not pass on this head.');
+            }
+
+            const [current, currentBase, currentRun] = await Promise.all([readPR(), readBase(), latest()]);
+            if (!eligible(current) || current.head.sha !== head || current.base.sha !== base ||
+                currentBase !== base || current.mergeable_state !== 'clean' ||
+                currentRun?.id !== run.id || currentRun.run_attempt !== run.run_attempt ||
+                currentRun.status !== 'completed' || currentRun.conclusion !== 'success' ||
+                currentRun.pull_requests?.length !== 1 || !matchPR(currentRun.pull_requests[0])) {
+              return stop('Head, base, merge readiness or latest Test changed. No merge.');
+            }
+
+            // GitHub rejects a changed head, and strict required checks gate the current base.
+            const { data: result } = await github.rest.pulls.merge({
+              ...repo, pull_number: number, sha: head
+            });
+            if (!result.merged) throw new Error('GitHub did not merge: ' + result.message);
+            core.notice('Merged verified PR #' + number + ' at ' + head + '.');
